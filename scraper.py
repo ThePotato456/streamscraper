@@ -119,6 +119,31 @@ class SharkScraper():
             self.events = []
             return []
 
+    def _is_stream_accessible(self, url: str):
+        """
+        Perform a lightweight availability check so we can skip streams that respond with
+        access violations such as HTTP 403/503.
+        """
+        try:
+            # Some hosts reject HEAD, so fall back to GET if needed.
+            response = requests.head(
+                url,
+                headers=self.headers,
+                timeout=10,
+                allow_redirects=True,
+            )
+            if response.status_code in (405, 501):
+                response = requests.get(
+                    url,
+                    headers=self.headers,
+                    timeout=10,
+                    allow_redirects=True,
+                )
+            return response.status_code < 400, response.status_code
+        except requests.RequestException as exc:
+            Logger.error(f"Failed to check stream {url}: {exc}")
+            return False, None
+
     def get_stream(self, identifier):
         if not self.events:
             self.get_events()
@@ -151,6 +176,7 @@ class SharkScraper():
             return []
 
         streams = []
+        inaccessible = []
         for channel_id in sorted(target_ids):
             try:
                 response = requests.get(
@@ -165,8 +191,18 @@ class SharkScraper():
                 continue
 
             for url in data.get("urls", []):
-                if url and url not in streams:
+                if not url or url in streams:
+                    continue
+
+                accessible, status_code = self._is_stream_accessible(url)
+                if accessible:
                     streams.append(url)
+                else:
+                    inaccessible.append((url, status_code))
+
+        for url, status in inaccessible:
+            Logger.error(f"Stream blocked or unavailable ({status}): {url}")
+
         return streams
 
 def main():
@@ -195,11 +231,14 @@ def main():
         selected_events = [event for event in events if event.get('channel_id') == user_input]
     else:
         query = user_input.lower()
-        selected_events = [
-            event for event in events
-            if query in (event.get('name') or '').lower()
-            or query in (event.get('category') or '').lower()
-        ]
+        if query.startswith("all"):
+            selected_events = events
+        else:
+            selected_events = [
+                event for event in events
+                if query in (event.get('name') or '').lower()
+                or query in (event.get('category') or '').lower()
+            ]
 
     if selected_events:
         logger.info(f"Selected {len(selected_events)} event(s):")
@@ -214,7 +253,7 @@ def main():
                 for stream in streams:
                     logger.info(f"\t\tStream URL: {stream}")
             else:
-                logger.error(f"\tNo streams found for channel {channel_id}")
+                logger.error(f"\tNo streams found for channel {event.get('category', '')} - {event.get('name', '')} - {channel_id}")
     else:
         logger.error("No matching events found.")
     
